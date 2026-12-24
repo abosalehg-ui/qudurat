@@ -113,7 +113,7 @@
                     <p>تناظر لفظي، إكمال جمل، استيعاب مقروء، والخطأ السياقي</p>
                     <span class="card-meta">
                         <span class="card-badge">4 فئات</span>
-                        <span class="card-badge" id="verbalProgress">0% مكتمل</span>
+                        <span class="card-badge" id="verbalProgress">0% إتقان</span>
                     </span>
                 </button>
 
@@ -123,7 +123,7 @@
                     <p>نسب ومعادلات، إحصاء، هندسة، ومقارنات</p>
                     <span class="card-meta">
                         <span class="card-badge">5 فئات</span>
-                        <span class="card-badge" id="quantProgress">0% مكتمل</span>
+                        <span class="card-badge" id="quantProgress">0% إتقان</span>
                     </span>
                 </button>
 
@@ -255,8 +255,8 @@
 
             <div class="question-container" id="questionContainer"></div>
 
-            <div class="explanation-box" id="explanationBox">
-                <div class="explanation-title"><span aria-hidden="true">💡</span> الشرح</div>
+            <div class="explanation-box" id="explanationBox" role="status">
+                <p class="explanation-title" id="explanationVerdict"></p>
                 <p id="explanationText"></p>
             </div>
 
@@ -265,11 +265,17 @@
                 <button type="button" class="btn btn-primary" id="nextBtn" data-action="next-question">التالي →</button>
                 <button type="button" class="btn btn-success is-hidden" id="finishBtn" data-action="finish-practice">إنهاء ✓</button>
             </div>
+
+            <details class="question-map is-hidden" id="questionMap">
+                <summary id="questionMapSummary">خريطة الأسئلة</summary>
+                <div class="question-map-grid" id="questionMapGrid"></div>
+            </details>
         </div>
 
         <!-- Results Page -->
         <div class="page" id="page-results">
             <div class="results-container" id="resultsContainer"></div>
+            <div id="reviewContainer"></div>
         </div>
 
         <!-- Solved Examples Page -->
@@ -582,7 +588,8 @@
                     <strong>تنسيق ملف CSV المطلوب:</strong><br>
                     <code>id, section, subcategory, difficulty, text, optionA, optionB, optionC, optionD, correct, explanation, context</code><br>
                     <small>section: verbal أو quant • subcategory: من فئات القسم • difficulty: easy/medium/hard • correct: 0-3 • explanation وcontext اختياريان</small><br>
-                    <small>صف بـ<code>id</code> سؤال موجود يُحدّث ذلك السؤال، وصف بلا <code>id</code> (أو بمعرّف غير موجود) يُضاف سؤالاً جديداً، وصف يطابق نصّه سؤالاً موجوداً يُتخطّى — فتصدير الملف وتعديله ثم استيراده لا يكرر الأسئلة.</small>
+                    <small>صف بـ<code>id</code> سؤال موجود يُحدّث ذلك السؤال، وصف بلا <code>id</code> (أو بمعرّف غير موجود) يُضاف سؤالاً جديداً، وصف يطابق نصّه سؤالاً موجوداً يُتخطّى — فتصدير الملف وتعديله ثم استيراده لا يكرر الأسئلة.</small><br>
+                    <small>من Excel اختر «CSV UTF-8»: صيغة «CSV» العادية تُقرأ أيضاً، لكنها تُسقط رموزاً مثل √ وπ فتُتخطّى أسئلتها.</small>
                 </div>
             </div>
         </div>

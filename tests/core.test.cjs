@@ -694,3 +694,130 @@ test('planCSVImport: تصدير بنك العينة كاملاً ثم استير
     assert.strictEqual(plan.invalid, 0);
     assert.strictEqual(plan.unchanged, sample.length);
 });
+
+// ---------- معرّفات المحتوى المخصص ----------
+test('nextCustomId: من 10 خانات، ولا يكرر معرّفاً مأخوذاً، ويلتف عند آخر النطاق', () => {
+    assert.strictEqual(core.nextCustomId([], () => 0), 1000000000);
+    assert.strictEqual(core.nextCustomId([1000000000, 1000000001], () => 0), 1000000002);
+    assert.strictEqual(core.nextCustomId([9999999999], () => 1 - 1e-11), 1000000000);
+    assert.ok(core.isCustomId(core.nextCustomId([])));
+    assert.strictEqual(core.isCustomId(505), false);
+});
+
+test('normalizeCustomIds ينقل المعرّفات القديمة والمكررة ويحفظ ربط المحفوظات، ولا يغيّر السليم', () => {
+    const content = {
+        customQuestions: [{ id: 505, text: 'أ' }, { id: 2000000000, text: 'ب' }, { id: 2000000000, text: 'ج' }],
+        customTests: [{ id: 1005 }],
+        deletedQuestionIds: [3]
+    };
+    const out = core.normalizeCustomIds(content, [505, 7, 2000000000]);
+    const ids = out.userContent.customQuestions.map(q => q.id);
+    assert.strictEqual(out.changed, true);
+    assert.strictEqual(new Set(ids).size, 3);
+    assert.ok(ids.every(core.isCustomId));
+    assert.strictEqual(ids[1], 2000000000);
+    assert.deepStrictEqual(out.savedQuestions, [ids[0], 7, 2000000000]);
+    assert.ok(core.isCustomId(out.userContent.customTests[0].id));
+    assert.deepStrictEqual(out.userContent.deletedQuestionIds, [3]);
+    assert.strictEqual(content.customQuestions[0].id, 505); // الأصل لم يُمس
+    assert.strictEqual(core.normalizeCustomIds(out.userContent, out.savedQuestions).changed, false);
+});
+
+test('planCSVImport: ملف من جهاز آخر يحتفظ بمعرّفاته، فتصحيحه لاحقاً يحدّث ولا يكرر', () => {
+    const theirs = sampleQ(3000000000, 'سؤال معلم آخر');
+    const mine = sampleQ(2000000000, 'سؤالي');
+    const first = core.planCSVImport(toRows([theirs]), [mine], 4000000000);
+    assert.deepStrictEqual(first.added.map(q => q.id), [3000000000]);
+    const second = core.planCSVImport(toRows([{ ...theirs, text: 'سؤال معلم آخر مصحح' }]), [mine, ...first.added], 4000000000);
+    assert.deepStrictEqual(second.updated.map(q => q.id), [3000000000]);
+    assert.strictEqual(second.added.length, 0);
+});
+
+test('planCSVImport: معرّف قديم غير موجود لا يُحفظ، والتسلسل يتخطى المأخوذ', () => {
+    const plan = core.planCSVImport(toRows([sampleQ(505, 'جديد')]), [sampleQ(4000000000, 'موجود')], 4000000000);
+    assert.deepStrictEqual(plan.added.map(q => q.id), [4000000001]);
+});
+
+test('planCSVImport: ترميز مُسقِط للرموز لا يستبدل سؤالاً سليماً بنسخته التالفة', () => {
+    const good = sampleQ(1, 'قيمة √16 هي؟');
+    const rows = toRows([{ ...good, text: 'قيمة ?16 هي؟' }]);
+    const lossy = core.planCSVImport(rows, [good], 100, Infinity, { lossy: true });
+    assert.strictEqual(lossy.damaged, 1);
+    assert.strictEqual(lossy.updated.length, 0);
+    assert.strictEqual(core.planCSVImport(rows, [good], 100).updated.length, 1);
+});
+
+// ---------- ترميز CSV وفاصله ----------
+test('decodeTextBytes يقرأ UTF-8 وWindows-1256 وUTF-16', () => {
+    assert.deepStrictEqual(core.decodeTextBytes(new TextEncoder().encode('سؤال')), { text: 'سؤال', encoding: 'utf-8' });
+    assert.deepStrictEqual(core.decodeTextBytes(Uint8Array.from([0xD3, 0xC4, 0xC7, 0xE1])), { text: 'سؤال', encoding: 'windows-1256' });
+    const utf16 = Uint8Array.from([0xFF, 0xFE, ...Buffer.from('سؤال', 'utf16le')]);
+    assert.deepStrictEqual(core.decodeTextBytes(utf16), { text: 'سؤال', encoding: 'utf-16le' });
+    assert.strictEqual(core.decodeTextBytes(Buffer.from('\uFEFFid')).text, 'id'); // الـBOM يُحذف
+});
+
+test('detectDelimiter يستنتج الفاصل من العناوين، وparseCSV يحترمه', () => {
+    assert.strictEqual(core.detectDelimiter('id,text\n1;2;3;4'), ',');
+    assert.strictEqual(core.detectDelimiter('id\ttext\r\n'), '\t');
+    const text = 'id;text\n1;"أ;ب, ج"';
+    assert.strictEqual(core.detectDelimiter(text), ';');
+    assert.deepStrictEqual(core.parseCSV(text, ';'), [['id', 'text'], ['1', 'أ;ب, ج']]);
+});
+
+// ---------- الجلسة المحفوظة ----------
+const HOUR = 3600000;
+const storedSession = extra => ({
+    mode: 'practice', questions: [{ options: ['أ', 'ب', 'ج', 'د'], correct: 0 }], answers: [null],
+    currentIndex: 0, startTime: NOW.getTime(), timeLimit: null, ...extra
+});
+
+test('getSessionStatus: استئناف، وانتهاء وقت، وقِدَم، وتلف', () => {
+    const at = h => NOW.getTime() + h * HOUR;
+    assert.strictEqual(core.getSessionStatus(storedSession(), at(48)), 'resumable');
+    assert.strictEqual(core.getSessionStatus(storedSession(), at(24 * 8)), 'stale');
+    assert.strictEqual(core.getSessionStatus(storedSession({ savedAt: at(24 * 6) }), at(24 * 8)), 'resumable');
+    const timed = storedSession({ mode: 'test', timeLimit: HOUR });
+    assert.strictEqual(core.getSessionStatus(timed, at(0.5)), 'resumable');
+    assert.strictEqual(core.getSessionStatus(timed, at(500)), 'timed-out');
+    assert.strictEqual(core.getSessionStatus(storedSession({ mode: 'daily' }), at(1)), 'resumable');
+    assert.strictEqual(core.getSessionStatus(storedSession({ mode: 'daily' }), at(24)), 'stale');
+    for (const bad of [null, {}, storedSession({ currentIndex: 5 }), storedSession({ answers: [] }),
+        storedSession({ mode: 'x' }), storedSession({ questions: [null] })]) {
+        assert.strictEqual(core.getSessionStatus(bad, at(0)), 'stale');
+    }
+});
+
+test('calculateSessionResults لا يحسب الغياب بعد انتهاء الوقت وقتَ حل', () => {
+    const session = storedSession({ mode: 'test', timeLimit: HOUR, startTime: Date.now() - 10 * HOUR });
+    session.questions[0] = { ...session.questions[0], section: 'verbal', subcategory: 'analogy' };
+    assert.strictEqual(core.calculateSessionResults(session).timeSpent, HOUR);
+});
+
+test('creditAnswers بتاريخ أقدم من آخر نشاط لا يُرجع التتابع', () => {
+    const p = freshProgress();
+    const cats = [{ key: 'verbal_analogy', correct: true }];
+    core.creditAnswers(p, cats, NOW);
+    const { streak, lastActive } = p;
+    assert.strictEqual(streak, 1);
+    core.creditAnswers(p, cats, new Date(NOW.getTime() - 72 * HOUR));
+    assert.strictEqual(p.streak, streak);
+    assert.strictEqual(p.lastActive, lastActive);
+});
+
+// ---------- متفرقات ----------
+test('sanitizeProgress لا يمرّر نصاً حراً في حقول التحدي اليومي', () => {
+    const { dailyChallenge } = core.sanitizeProgress({
+        dailyChallenge: { date: '<b>x</b>', completed: 'yes', correct: '<img src=x>', total: 5, extra: '<i>' }
+    });
+    assert.deepStrictEqual(dailyChallenge, { date: null, completed: false, correct: 0, total: 5 });
+});
+
+test('groupByContext يجمع أسئلة النص الواحد ولا يفقد سؤالاً', () => {
+    const list = [{ id: 1, context: 'أ' }, { id: 2 }, { id: 3, context: 'ب' }, { id: 4, context: 'أ' }, { id: 5 }];
+    assert.deepStrictEqual(core.groupByContext(list).map(x => x.id), [1, 4, 2, 3, 5]);
+});
+
+test('getAccuracy يعيد صفراً بلا إجابات', () => {
+    assert.strictEqual(core.getAccuracy({}), 0);
+    assert.strictEqual(core.getAccuracy({ questionsAnswered: 3, correctAnswers: 2 }), 67);
+});

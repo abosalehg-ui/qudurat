@@ -3,6 +3,10 @@
 // لا يُخزَّن في localStorage إلا محتوى المستخدم، حتى تصل تحديثات المحتوى
 // في الإصدارات الجديدة إلى المستخدمين الحاليين.
 // دوال البناء والترحيل والتحقق كلها في app-core.js (نقية وقابلة للاختبار في Node).
+// أسئلة العينة تُبنى مرة واحدة — كانت 500+ كائن تُنشأ مع كل إضافة أو حذف
+const SAMPLE_QUESTIONS = getSampleQuestions();
+const SAMPLE_TESTS = getSampleTests();
+
 let questionsDB = [];
 let testsDB = [];
 let userContent = emptyUserContent();
@@ -19,6 +23,7 @@ let userProgress = {
 
 // Current session state
 const EMPTY_SESSION = {
+    id: null,
     mode: null, // 'practice' | 'test' | 'daily'
     section: null,
     subcategory: null,
@@ -274,6 +279,7 @@ function init() {
     checkDailyChallenge();
     bindEvents();
     renderRoute(); // دعم الروابط العميقة (مثل ‎#tests) عند فتح الصفحة
+    requestSessionLock();
     offerSessionResume();
 }
 
@@ -289,7 +295,7 @@ function loadData() {
                     userProgress = sanitizeProgress({ ...userProgress, ...data.progress });
                 }
             } else if (data && typeof data === 'object') {
-                const migrated = migrateLegacyData(data, getSampleQuestions(), getSampleTests());
+                const migrated = migrateLegacyData(data, SAMPLE_QUESTIONS, SAMPLE_TESTS);
                 userContent = migrated.userContent;
                 if (migrated.progress) userProgress = sanitizeProgress({ ...userProgress, ...migrated.progress });
                 saveData();
@@ -302,12 +308,42 @@ function loadData() {
             showToast('تعذر قراءة بياناتك المحفوظة فأُعيدت التهيئة، وحُفظت نسخة منها للاسترجاع', 'error', 6000);
         }
     }
+    if (applyNormalizedIds()) saveData();
     rebuildDB();
 }
 
+// محتوى أُنشئ بإصدار أقدم (معرّفات متسلسلة من 505) يُنقل إلى النطاق المخصص مرة واحدة
+function applyNormalizedIds() {
+    const normalized = normalizeCustomIds(userContent, userProgress.savedQuestions);
+    if (!normalized.changed) return false;
+    userContent = normalized.userContent;
+    userProgress.savedQuestions = normalized.savedQuestions;
+    return true;
+}
+
+// تبويب آخر حفظ بياناته: نعتمدها هنا، وإلا كتب الحفظ التالي فوقها ومحا تقدمه
+function syncFromOtherTab(e) {
+    if (e.key !== STORAGE_KEYS.data || !e.newValue) return;
+    loadData();
+    renderAll();
+}
+
+function renderAll() {
+    updateUI();
+    renderStreak();
+    renderDailyChallenge();
+    renderTests();
+    renderAdminTests();
+    renderSolvedExamples();
+    renderSavedQuestions();
+    renderProgress();
+    renderRecommendations();
+    renderQuestionsTable();
+}
+
 function rebuildDB() {
-    questionsDB = buildQuestionsDB(getSampleQuestions(), userContent);
-    testsDB = buildTestsDB(getSampleTests(), userContent);
+    questionsDB = buildQuestionsDB(SAMPLE_QUESTIONS, userContent);
+    testsDB = buildTestsDB(SAMPLE_TESTS, userContent);
 }
 
 function saveData() {
@@ -336,21 +372,12 @@ function commitChange(mutate) {
     return false;
 }
 
-// المحذوف من العينة داخل الحساب حتى لا يُعاد استخدام معرّفه لسؤال جديد
 function nextQuestionId() {
-    return nextId([
-        ...getSampleQuestions().map(q => q.id),
-        ...userContent.customQuestions.map(q => q.id),
-        ...userContent.deletedQuestionIds
-    ]);
+    return nextCustomId(userContent.customQuestions.map(q => q.id));
 }
 
 function nextTestId() {
-    return nextId([
-        ...getSampleTests().map(t => t.id),
-        ...userContent.customTests.map(t => t.id),
-        ...userContent.deletedTestIds
-    ]);
+    return nextCustomId(userContent.customTests.map(t => t.id));
 }
 
 // سؤال مخصص يُستبدل في مكانه، وسؤال العينة يُحفظ تجاوزاً (override) حتى لا يضيع عند تحديث المحتوى
@@ -447,8 +474,14 @@ async function setupAdminPassword() {
 
         const salt = randomSalt();
         const hash = await derivePassword(pwd, salt);
-        storageSet(localStorage, STORAGE_KEYS.adminSalt, salt);
-        storageSet(localStorage, STORAGE_KEYS.adminPwd, hash);
+        // الملح والمشتق زوج واحد: حفظ أحدهما دون الآخر يقفل اللوحة على صاحبها
+        const oldSalt = storageGet(localStorage, STORAGE_KEYS.adminSalt);
+        if (!storageSet(localStorage, STORAGE_KEYS.adminSalt, salt)
+            || !storageSet(localStorage, STORAGE_KEYS.adminPwd, hash)) {
+            if (oldSalt) storageSet(localStorage, STORAGE_KEYS.adminSalt, oldSalt);
+            showToast('تعذّر حفظ كلمة المرور — مساحة التخزين ممتلئة أو التصفح خاص', 'error', 5000);
+            return false;
+        }
         storageSet(sessionStorage, STORAGE_KEYS.adminUnlocked, '1');
         showToast('✓ تم حفظ كلمة المرور', 'success');
         return true;
@@ -474,7 +507,7 @@ async function changeAdminPassword() {
         showToast('كلمة المرور الحالية غير صحيحة', 'error');
         return;
     }
-    try { localStorage.removeItem(STORAGE_KEYS.adminPwd); } catch (_) { /* تجاهل */ }
+    // القديمة تبقى حتى تُحفظ الجديدة فوقها، فالإلغاء لا يترك اللوحة بلا كلمة مرور
     await setupAdminPassword();
 }
 
@@ -501,6 +534,8 @@ function redirectRoute(pageName) {
 async function renderRoute() {
     const raw = location.hash.replace('#', '') || 'home';
     const pageName = VALID_PAGES.has(raw) ? raw : 'home';
+    // مغادرة اللوحة (بزر الرجوع مثلاً) تُغلق نافذة كلمة المرور المعلّقة
+    if (pageName !== 'admin' && passwordResolver) resolvePassword(null);
     if (pageName === currentPage) return;
 
     // صفحة التدريب بلا جلسة نشطة (رابط مباشر أو رجوع بعد الانتهاء)
@@ -508,9 +543,16 @@ async function renderRoute() {
         return redirectRoute('home');
     }
 
+    // شاشة النتيجة تُبنى عند إنهاء جلسة — بلا جلسة منتهية تكون فارغة
+    if (pageName === 'results' && !lastSession) {
+        return redirectRoute('home');
+    }
+
     // حماية الاختبار المؤقت الجاري من مغادرة غير مقصودة بزر الرجوع
     if (currentPage === 'practice' && currentSession.mode === 'test' && timerInterval && pageName !== 'results') {
         const leave = await askConfirm('لديك اختبار جارٍ — ستُلغى نتيجته إذا غادرت. هل تريد المغادرة؟', { okLabel: 'مغادرة' });
+        // انتهى الوقت والحوار مفتوح: صُحّح الاختبار وتولّى finishPractice التنقّل
+        if (!currentSession.mode) return;
         if (!leave) {
             return redirectRoute('practice');
         }
@@ -519,6 +561,7 @@ async function renderRoute() {
 
     if (pageName === 'admin') {
         const ok = await ensureAdminAuth();
+        if (location.hash !== '#admin') return; // غادر المستخدم أثناء الانتظار
         if (!ok) {
             return redirectRoute(currentPage || 'home');
         }
@@ -550,7 +593,7 @@ function activatePage(pageName) {
     if (pageName === 'progress') renderProgress();
     if (pageName === 'solved') renderSolvedExamples();
     if (pageName === 'verbal' || pageName === 'quant') renderMasteryBars();
-    if (pageName === 'home') { updateUI(); renderRecommendations(); }
+    if (pageName === 'home') { refreshDay(); updateUI(); renderRecommendations(); }
 
     currentPage = pageName;
     document.title = `${pageTitle(pageName)} | قدراتي`;
@@ -601,50 +644,113 @@ function closeMobileMenu() {
 }
 
 // ==================== Session persistence ====================
-// الجلسة كانت في الذاكرة فقط: تحديث الصفحة أثناء اختبار 125 دقيقة يمحوها.
-function persistSession() {
-    if (!currentSession.mode) {
-        try { sessionStorage.removeItem(STORAGE_KEYS.session); } catch (_) { /* تجاهل */ }
-        return;
+// الجلسة تُحفظ في مكانين:
+// - sessionStorage: خاصة بالتبويب، وتكفي عند تحديث الصفحة.
+// - localStorage: نسخة تبقى بعد إغلاق التبويب أو تفريغ الجوال له من الذاكرة.
+// والنسخة الثانية مشتركة بين التبويبات، فلا يعرضها تبويب إلا إذا ملك قفلها (Web
+// Locks)، والقفل يتحرر تلقائياً بإغلاق صاحبه — فلا يُستأنف اختبار جارٍ في مكانين.
+let sessionLockHeld = false;
+let sessionLockReady = null;
+
+function requestSessionLock() {
+    if (sessionLockReady) return sessionLockReady;
+    if (!navigator.locks) {
+        sessionLockHeld = true;
+        sessionLockReady = Promise.resolve();
+        return sessionLockReady;
     }
-    // savedAt يسمح عند الاستئناف بخصم مدة الغياب من الوقت المستغرق
-    storageSet(sessionStorage, STORAGE_KEYS.session, JSON.stringify({ ...currentSession, savedAt: Date.now() }));
+    sessionLockReady = new Promise(resolve => {
+        navigator.locks.request('qudurat-session', () => {
+            sessionLockHeld = true;
+            resolve();
+            return new Promise(() => { /* يُمسك القفل ما دام التبويب مفتوحاً */ });
+        }).catch(err => {
+            console.warn('تعذر حجز قفل الجلسة:', err);
+            resolve();
+        });
+    });
+    return sessionLockReady;
 }
 
-function clearSession() {
+function newSessionId() {
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readStoredSession(store) {
+    const raw = storageGet(store, STORAGE_KEYS.session);
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw);
+    } catch (err) {
+        console.error('تعذر قراءة الجلسة المحفوظة:', err);
+        return null;
+    }
+}
+
+function removeStored(store, key) {
+    try { store.removeItem(key); } catch (_) { /* تخزين محجوب: لا شيء نمحوه */ }
+}
+
+// النسخة المشتركة ملكنا إن ملكنا القفل، أو كانت غير موجودة، أو كانت لجلستنا نفسها
+function ownsSharedSession(sessionId) {
+    if (sessionLockHeld) return true;
+    const shared = readStoredSession(localStorage);
+    return !shared || (Boolean(sessionId) && shared.id === sessionId);
+}
+
+function persistSession() {
+    if (!currentSession.mode) return;
+    // savedAt يسمح عند الاستئناف بخصم مدة الغياب من الوقت المستغرق
+    const data = JSON.stringify({ ...currentSession, savedAt: Date.now() });
+    storageSet(sessionStorage, STORAGE_KEYS.session, data);
+    if (ownsSharedSession(currentSession.id)) storageSet(localStorage, STORAGE_KEYS.session, data);
+}
+
+function clearSession(sessionId = currentSession.id) {
     currentSession = { ...EMPTY_SESSION };
     stopTimer();
-    persistSession();
+    removeStored(sessionStorage, STORAGE_KEYS.session);
+    if (ownsSharedSession(sessionId)) removeStored(localStorage, STORAGE_KEYS.session);
 }
 
 async function offerSessionResume() {
-    const raw = storageGet(sessionStorage, STORAGE_KEYS.session);
-    if (!raw || currentSession.mode) return;
-    let saved;
-    try {
-        saved = JSON.parse(raw);
-    } catch (err) {
-        console.error('تعذر قراءة الجلسة المحفوظة:', err);
-        try { sessionStorage.removeItem(STORAGE_KEYS.session); } catch (_) { /* تجاهل */ }
+    let saved = readStoredSession(sessionStorage);
+    if (!saved && storageGet(localStorage, STORAGE_KEYS.session)) {
+        // القفل عند تبويب آخر يعني أن الجلسة جارية فيه الآن
+        await Promise.race([requestSessionLock(), new Promise(r => setTimeout(r, 500))]);
+        if (sessionLockHeld) saved = readStoredSession(localStorage);
+    }
+    if (!saved || currentSession.mode) return;
+
+    const status = getSessionStatus(saved);
+    if (status === 'stale') {
+        clearSession(saved.id);
         return;
     }
-    if (!saved || !saved.mode || !Array.isArray(saved.questions) || !saved.questions.length) return;
+    const answered = saved.answers.filter(a => a !== null).length;
 
-    // اختبار مؤقت انتهى وقته أثناء الغياب لا يُستأنف
-    if (saved.timeLimit && Date.now() - saved.startTime >= saved.timeLimit) {
-        try { sessionStorage.removeItem(STORAGE_KEYS.session); } catch (_) { /* تجاهل */ }
-        showToast('انتهى وقت الاختبار الذي كان جارياً', 'warning', 5000);
+    // اختبار انتهى وقته أثناء الغياب يُصحَّح بإجاباته كما لو كانت الصفحة مفتوحة،
+    // ويُحتسب في يوم انتهائه لا يوم فتح التطبيق
+    if (status === 'timed-out') {
+        if (!answered) {
+            clearSession(saved.id);
+            showToast('انتهى وقت الاختبار الذي كان جارياً قبل أن تجيب عن أي سؤال', 'warning', 5000);
+            return;
+        }
+        currentSession = saved;
+        showToast('انتهى وقت الاختبار أثناء غيابك — صُحّح بالإجابات التي حفظناها', 'warning', 6000);
+        finishPractice(new Date(saved.startTime + saved.timeLimit));
         return;
     }
 
     const label = saved.mode === 'test' ? `الاختبار «${saved.testName || 'تجريبي'}»` : 'جلسة التدريب';
-    const answered = saved.answers.filter(a => a !== null).length;
     const resume = await askConfirm(
         `${label} لم يكتمل (${answered} من ${saved.questions.length} سؤالاً). هل تريد استئنافه؟`,
         { title: 'استئناف؟', okLabel: 'استئناف', danger: false }
     );
+    if (currentSession.mode) return; // بدأ جلسة أخرى والحوار معلّق
     if (!resume) {
-        clearSession();
+        clearSession(saved.id);
         return;
     }
     // في التدريب الحر كان «الوقت المستغرق» يُحسب من startTime الأصلي فيتضخم
@@ -654,8 +760,14 @@ async function offerSessionResume() {
         saved.startTime += Math.max(0, Date.now() - saved.savedAt);
     }
     delete saved.savedAt;
-    currentSession = saved;
+    currentSession = { ...saved, id: saved.id || newSessionId() };
+    beginSession();
+}
+
+// بداية موحّدة لكل جلسة، جديدة كانت أو مستأنفة
+function beginSession() {
     setPracticeBackHandler();
+    persistSession();
     showPage('practice');
     renderQuestion();
     if (currentSession.timeLimit) startTimer();
@@ -665,7 +777,7 @@ async function offerSessionResume() {
 // الخيارات تُخلط لكل سؤال: ترتيبها في البيانات ثابت وموقع الإجابة الصحيحة
 // فيها منحاز، فبلا خلط يستطيع الطالب التخمين بالموقع.
 function buildSessionQuestions(list) {
-    return shuffleArray([...list]).map(shuffleQuestionOptions);
+    return groupByContext(shuffleArray([...list])).map(shuffleQuestionOptions);
 }
 
 function startPractice(section, subcategory) {
@@ -678,6 +790,7 @@ function startPractice(section, subcategory) {
 
     currentSession = {
         ...EMPTY_SESSION,
+        id: newSessionId(),
         mode: 'practice',
         section,
         subcategory,
@@ -686,10 +799,7 @@ function startPractice(section, subcategory) {
         startTime: Date.now()
     };
 
-    setPracticeBackHandler();
-    persistSession();
-    showPage('practice');
-    renderQuestion();
+    beginSession();
 }
 
 async function startTest(testId) {
@@ -720,6 +830,7 @@ async function startTest(testId) {
 
     currentSession = {
         ...EMPTY_SESSION,
+        id: newSessionId(),
         mode: 'test',
         section: 'mixed',
         questions: buildSessionQuestions(questions),
@@ -729,18 +840,15 @@ async function startTest(testId) {
         testName: test.name
     };
 
-    setPracticeBackHandler();
-    persistSession();
-    showPage('practice');
-    renderQuestion();
-    startTimer();
+    beginSession();
 }
 
 function setPracticeBackHandler() {
     const btn = document.getElementById('practiceBackBtn');
     btn.onclick = async () => {
         if (currentSession.mode === 'test') {
-            const done = await askConfirm('هل أنت متأكد من إنهاء الاختبار؟ ستُحتسب النتيجة بإجاباتك الحالية.', { okLabel: 'إنهاء' });
+            const left = unansweredCount();
+            const done = await askConfirm(`هل أنت متأكد من إنهاء الاختبار؟ ستُحتسب النتيجة بإجاباتك الحالية${left ? ` (بلا إجابة: ${left})` : ''}.`, { okLabel: 'إنهاء' });
             if (done) finishPractice();
         } else if (currentSession.mode === 'daily') {
             showPage('home');
@@ -767,11 +875,13 @@ function renderQuestion() {
     const revealed = currentSession.mode === 'practice' && answered !== null;
 
     let html = `
-        <button type="button" class="saved-indicator" data-action="toggle-save" data-id="${safeId(q.id)}"
-                aria-pressed="${isSaved}" aria-label="حفظ السؤال للمراجعة لاحقاً">${isSaved ? '🔖' : '☆'}</button>
         <div class="question-header">
             <span class="question-number">السؤال ${current} من ${total}</span>
-            <span class="question-difficulty difficulty-${difficulty}">${escapeHTML(getDifficultyLabel(difficulty))}</span>
+            <span class="question-tools">
+                <span class="question-difficulty difficulty-${difficulty}">${escapeHTML(getDifficultyLabel(difficulty))}</span>
+                <button type="button" class="saved-indicator" data-action="toggle-save" data-id="${safeId(q.id)}"
+                        aria-pressed="${isSaved}" aria-label="حفظ السؤال للمراجعة لاحقاً">${isSaved ? '🔖' : '☆'}</button>
+            </span>
         </div>
     `;
 
@@ -796,7 +906,7 @@ function renderQuestion() {
             <button type="button" class="option ${stateClass}" role="radio" tabindex="${tabindex}"
                     aria-checked="${answered === i}" data-action="select-option" data-index="${i}">
                 <span class="option-letter" aria-hidden="true">${OPTION_LETTERS[i]}</span>
-                <span>${escapeHTML(opt)}</span>
+                <span>${escapeHTML(opt)}</span>${optionMark(stateClass)}
             </button>
         `;
     });
@@ -806,8 +916,12 @@ function renderQuestion() {
 
     const explanationBox = document.getElementById('explanationBox');
     if (revealed) {
-        document.getElementById('explanationText').textContent = q.explanation || 'لا يوجد شرح لهذا السؤال.';
+        // الصندوق role="status": يُظهر أولاً ثم يُملأ حتى يُعلنه قارئ الشاشة
         explanationBox.classList.add('show');
+        document.getElementById('explanationVerdict').textContent = answered === q.correct
+            ? '✓ إجابة صحيحة'
+            : `✗ إجابة خاطئة — الصحيحة: ${q.options[q.correct]}`;
+        document.getElementById('explanationText').textContent = q.explanation || 'لا يوجد شرح لهذا السؤال.';
     } else {
         explanationBox.classList.remove('show');
     }
@@ -817,6 +931,45 @@ function renderQuestion() {
     // التدريب الحر يُنهى في أي لحظة (فيه كل أسئلة الفئة: من 37 إلى 90 سؤالاً)
     const canFinish = current === total || currentSession.mode === 'practice';
     document.getElementById('finishBtn').classList.toggle('is-hidden', !canFinish);
+    renderQuestionMap();
+}
+
+// علامة نصية بجانب اللون: اللون وحده لا يصل قارئ الشاشة ولا المصاب بعمى الألوان
+function optionMark(state) {
+    if (state === 'correct') return '<span class="option-mark" aria-hidden="true">✓</span><span class="sr-only">(الإجابة الصحيحة)</span>';
+    if (state === 'wrong') return '<span class="option-mark" aria-hidden="true">✗</span><span class="sr-only">(إجابتك، خاطئة)</span>';
+    return '';
+}
+
+function unansweredCount() {
+    return currentSession.answers.filter(a => a === null).length;
+}
+
+// خريطة الاختبار: انتقال مباشر لأي سؤال وتمييز المتروك (120 سؤالاً بلا قفز مرهقة)
+function renderQuestionMap() {
+    const map = document.getElementById('questionMap');
+    const show = currentSession.mode === 'test' || currentSession.mode === 'daily';
+    map.classList.toggle('is-hidden', !show);
+    if (!show) return;
+    const total = currentSession.questions.length;
+    document.getElementById('questionMapSummary').textContent =
+        `خريطة الأسئلة — أجبت عن ${total - unansweredCount()} من ${total}`;
+    document.getElementById('questionMapGrid').innerHTML = currentSession.answers.map((a, i) => {
+        const isCurrent = i === currentSession.currentIndex;
+        return `<button type="button" class="map-cell ${a !== null ? 'answered' : ''} ${isCurrent ? 'current' : ''}"
+                        data-action="goto-question" data-index="${i}" ${isCurrent ? 'aria-current="true"' : ''}
+                        aria-label="السؤال ${i + 1}، ${a !== null ? 'مُجاب' : 'بلا إجابة'}">${i + 1}</button>`;
+    }).join('');
+}
+
+function gotoQuestion(index) {
+    if (!currentSession.questions[index]) return;
+    currentSession.currentIndex = index;
+    persistSession();
+    renderQuestion();
+    document.getElementById('questionContainer').scrollIntoView({ block: 'start' });
+    const active = document.querySelector('#questionContainer .option[tabindex="0"]');
+    if (active) active.focus({ preventScroll: true });
 }
 
 // تحديث زر الحفظ وحده بدل إعادة بناء السؤال كاملاً (يحافظ على التركيز)
@@ -885,7 +1038,23 @@ function nextQuestion() {
     }
 }
 
-function finishPractice() {
+// زر «إنهاء»: المتروك قد يكون سهواً، فيُنبَّه إليه قبل التصحيح
+async function requestFinish() {
+    const left = currentSession.mode && currentSession.mode !== 'practice' ? unansweredCount() : 0;
+    if (left > 0) {
+        const done = await askConfirm(`بقي بلا إجابة: ${left} من ${currentSession.questions.length}. هل تريد الإنهاء؟`,
+            { title: 'أسئلة بلا إجابة', okLabel: 'إنهاء' });
+        if (!done) return;
+    }
+    finishPractice();
+}
+
+// آخر جلسة منتهية — لمراجعة الأخطاء من شاشة النتيجة
+let lastSession = null;
+
+function finishPractice(now = new Date()) {
+    // الجلسة صُحّحت فعلاً (انتهى الوقت والحوار مفتوح) — تصحيح جلسة فارغة يعرض 0%
+    if (!currentSession.mode) return;
     stopTimer();
     const results = calculateSessionResults(currentSession);
 
@@ -898,7 +1067,7 @@ function finishPractice() {
     }
 
     const prevPoints = userProgress.points;
-    const outcome = applySessionToProgress(userProgress, currentSession, results);
+    const outcome = applySessionToProgress(userProgress, currentSession, results, now);
     if (outcome.dailyCompleted) {
         showToast(`🎉 أحسنت! +${DAILY_CHALLENGE_BONUS} نقطة مكافأة`, 'success', 4000);
     } else if (currentSession.mode === 'daily') {
@@ -907,6 +1076,7 @@ function finishPractice() {
     renderDailyChallenge();
     afterProgressChange(prevPoints);
 
+    lastSession = { questions: currentSession.questions, answers: currentSession.answers, mode: currentSession.mode };
     renderResults(results);
     clearSession();
     showPage('results');
@@ -914,6 +1084,7 @@ function finishPractice() {
 
 // ==================== Timer ====================
 function startTimer() {
+    stopTimer(); // لا مؤقتان معاً
     const container = document.getElementById('timerContainer');
     const timerValue = document.getElementById('timerValue');
     container.classList.add('show');
@@ -923,6 +1094,7 @@ function startTimer() {
 
         if (remaining <= 0) {
             stopTimer();
+            if (confirmResolver) resolveConfirm(false);
             showToast('انتهى الوقت — عُرضت نتيجتك', 'warning', 5000);
             finishPractice();
             return;
@@ -974,6 +1146,8 @@ function renderResults(results) {
     // نفس منطق صفحة التقدم (classifyCategories) حتى لا تصل الطالبَ رسالتان متناقضتان
     const { strengths, weaknesses } = classifyCategories(results.categoryStats);
 
+    const toReview = reviewItems().length;
+    document.getElementById('reviewContainer').innerHTML = '';
     document.getElementById('resultsContainer').innerHTML = `
         <h2 class="stack-gap-lg">🎉 نتيجة ${results.mode === 'test' ? 'الاختبار' : 'التدريب'}</h2>
 
@@ -1003,13 +1177,13 @@ function renderResults(results) {
 
         <div class="strength-weakness stack-gap-lg">
             <div class="sw-card strength">
-                <h4><span aria-hidden="true">✅</span> نقاط القوة</h4>
+                <h3><span aria-hidden="true">✅</span> نقاط القوة</h3>
                 <ul class="sw-list">
                     ${strengths.length ? strengths.map(s => `<li>${escapeHTML(s)}</li>`).join('') : '<li>استمر في التدريب لتحسين أدائك</li>'}
                 </ul>
             </div>
             <div class="sw-card weakness">
-                <h4><span aria-hidden="true">⚠️</span> تحتاج تحسين</h4>
+                <h3><span aria-hidden="true">⚠️</span> تحتاج تحسين</h3>
                 <ul class="sw-list">
                     ${weaknesses.length ? weaknesses.map(w => `<li>${escapeHTML(w)}</li>`).join('') : '<li>أداء ممتاز! استمر</li>'}
                 </ul>
@@ -1017,9 +1191,68 @@ function renderResults(results) {
         </div>
 
         <div class="results-actions">
+            ${toReview ? `<button type="button" class="btn btn-success" data-action="review-mistakes">📝 راجع أخطاءك (${toReview})</button>` : ''}
             <button type="button" class="btn btn-primary" data-action="page" data-page="home">العودة للرئيسية</button>
             <button type="button" class="btn btn-secondary" data-action="page" data-page="tests">اختبار آخر</button>
             <button type="button" class="btn btn-secondary" data-action="print">🖨️ طباعة / PDF</button>
+        </div>
+    `;
+}
+
+// الخاطئ من كل جلسة، ومعه المتروك في الاختبار والتحدي (في التدريب الحر لم يصل إليه)
+function reviewItems() {
+    if (!lastSession) return [];
+    return lastSession.questions
+        .map((q, i) => ({ q, answer: lastSession.answers[i], number: i + 1 }))
+        .filter(({ q, answer }) => (answer === null ? lastSession.mode !== 'practice' : answer !== q.correct));
+}
+
+function renderReview() {
+    const container = document.getElementById('reviewContainer');
+    const items = reviewItems();
+    container.innerHTML = `
+        <h2 class="section-title stack-gap" id="reviewHeading" tabindex="-1">📝 مراجعة الأخطاء (${items.length})</h2>
+        ${items.map(({ q, answer, number }) => questionCard(q, {
+            answer,
+            badge: `السؤال ${number} · ${getCategoryName(`${q.section}_${q.subcategory}`)}`,
+            note: answer === null ? 'لم تُجب عن هذا السؤال' : ''
+        })).join('')}
+    `;
+    const heading = document.getElementById('reviewHeading');
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
+}
+
+// بطاقة سؤال محلول — مشتركة بين النماذج المحلولة والمحفوظات ومراجعة الأخطاء
+function questionCard(q, { badge, answer = null, note = '', actions = '' } = {}) {
+    return `
+        <div class="question-container stack-gap-lg">
+            <div class="question-header">
+                <span class="card-badge">${escapeHTML(badge || getCategoryName(`${q.section}_${q.subcategory}`))}</span>
+                <span class="question-tools">
+                    <span class="question-difficulty difficulty-${safeToken(q.difficulty, DIFFICULTIES, 'medium')}">
+                        ${escapeHTML(getDifficultyLabel(q.difficulty))}
+                    </span>
+                    ${actions}
+                </span>
+            </div>
+            ${q.context ? `<div class="question-context">${escapeHTML(q.context)}</div>` : ''}
+            <div class="question-text">${escapeHTML(q.text)}</div>
+            ${note ? `<p class="review-note">${escapeHTML(note)}</p>` : ''}
+            <div class="options-list options-static">
+                ${q.options.map((opt, i) => {
+                    const state = i === q.correct ? 'correct' : (i === answer ? 'wrong' : '');
+                    return `
+                    <div class="option ${state}">
+                        <span class="option-letter" aria-hidden="true">${OPTION_LETTERS[i]}</span>
+                        <span>${escapeHTML(opt)}</span>${optionMark(state)}
+                    </div>`;
+                }).join('')}
+            </div>
+            <div class="explanation-box show">
+                <div class="explanation-title"><span aria-hidden="true">💡</span> الشرح التفصيلي</div>
+                <p>${escapeHTML(q.explanation || 'لا يوجد شرح لهذا السؤال.')}</p>
+            </div>
         </div>
     `;
 }
@@ -1059,22 +1292,9 @@ function renderSavedQuestions() {
         return;
     }
 
-    container.innerHTML = saved.map(q => `
-        <div class="question-container stack-gap">
-            <div class="question-header">
-                <span class="question-difficulty difficulty-${safeToken(q.difficulty, DIFFICULTIES, 'medium')}">
-                    ${escapeHTML(getDifficultyLabel(q.difficulty))}
-                </span>
-                <button type="button" class="btn btn-sm btn-danger" data-action="remove-saved" data-id="${safeId(q.id)}">إزالة</button>
-            </div>
-            <div class="question-text">${escapeHTML(q.text)}</div>
-            <div class="explanation-box show">
-                <div class="explanation-title"><span aria-hidden="true">💡</span> الإجابة والشرح</div>
-                <p><strong>الإجابة:</strong> ${escapeHTML(q.options[q.correct])}</p>
-                <p class="explanation-body">${escapeHTML(q.explanation || 'لا يوجد شرح لهذا السؤال.')}</p>
-            </div>
-        </div>
-    `).join('');
+    container.innerHTML = saved.map(q => questionCard(q, {
+        actions: `<button type="button" class="btn btn-sm btn-danger" data-action="remove-saved" data-id="${safeId(q.id)}">إزالة</button>`
+    })).join('');
 }
 
 function removeSaved(qId) {
@@ -1128,30 +1348,7 @@ function renderSolvedExamples() {
         return;
     }
 
-    container.innerHTML = visible.map(q => `
-        <div class="question-container stack-gap-lg">
-            <div class="question-header">
-                <span class="card-badge">${escapeHTML(getCategoryName(`${q.section}_${q.subcategory}`))}</span>
-                <span class="question-difficulty difficulty-${safeToken(q.difficulty, DIFFICULTIES, 'medium')}">
-                    ${escapeHTML(getDifficultyLabel(q.difficulty))}
-                </span>
-            </div>
-            ${q.context ? `<div class="question-context">${escapeHTML(q.context)}</div>` : ''}
-            <div class="question-text">${escapeHTML(q.text)}</div>
-            <div class="options-list options-static">
-                ${q.options.map((opt, i) => `
-                    <div class="option ${i === q.correct ? 'correct' : ''}">
-                        <span class="option-letter" aria-hidden="true">${OPTION_LETTERS[i]}</span>
-                        <span>${escapeHTML(opt)}${i === q.correct ? ' <span class="sr-only">(الإجابة الصحيحة)</span>' : ''}</span>
-                    </div>
-                `).join('')}
-            </div>
-            <div class="explanation-box show">
-                <div class="explanation-title"><span aria-hidden="true">💡</span> الشرح التفصيلي</div>
-                <p>${escapeHTML(q.explanation)}</p>
-            </div>
-        </div>
-    `).join('');
+    container.innerHTML = visible.map(q => questionCard(q)).join('');
 
     const moreBtn = document.getElementById('solvedMoreBtn');
     const remaining = pool.length - visible.length;
@@ -1180,9 +1377,7 @@ function renderProgress() {
     renderLevelDisplay();
     renderBadges();
 
-    const accuracy = userProgress.questionsAnswered > 0
-        ? Math.round((userProgress.correctAnswers / userProgress.questionsAnswered) * 100)
-        : 0;
+    const accuracy = getAccuracy(userProgress);
 
     document.getElementById('accuracyStats').innerHTML = bigStat(`${accuracy}%`, 'نسبة الإجابات الصحيحة');
     document.getElementById('questionsStats').innerHTML = bigStat(userProgress.questionsAnswered, 'سؤال تم حله');
@@ -1199,8 +1394,6 @@ function renderProgress() {
     document.getElementById('weaknessesList').innerHTML = weaknesses.length
         ? weaknesses.map(w => `<li>${escapeHTML(w)}</li>`).join('')
         : '<li>أكمل المزيد من التدريب لاكتشاف ما تحتاج تحسينه</li>';
-
-    document.getElementById('userScore').textContent = `${accuracy}%`;
 }
 
 function bigStat(value, label) {
@@ -1673,6 +1866,12 @@ function renderLevelDisplay() {
     `;
 }
 
+// التطبيق المثبّت يبقى مفتوحاً أياماً: ما يتبع «اليوم» يُحدَّث عند العودة إليه
+function refreshDay() {
+    checkDailyChallenge();
+    renderStreak();
+}
+
 function checkDailyChallenge() {
     const today = getTodayKey();
     userProgress.dailyChallenge = userProgress.dailyChallenge || {};
@@ -1692,7 +1891,7 @@ function renderDailyChallenge() {
         <div class="daily-row">
             <div>
                 <div class="daily-title">✓ تم إنجاز تحدي اليوم</div>
-                <div class="daily-sub">أصبت ${dc.correct} من ${dc.total} — عُد غداً لتحدٍّ جديد</div>
+                <div class="daily-sub">أصبت ${safeId(dc.correct)} من ${safeId(dc.total)} — عُد غداً لتحدٍّ جديد</div>
             </div>
             <div class="daily-emoji" aria-hidden="true">🎉</div>
         </div>
@@ -1712,19 +1911,17 @@ function startDailyChallenge() {
         showToast('لا توجد أسئلة كافية', 'warning');
         return;
     }
-    const pool = buildSessionQuestions(questionsDB).slice(0, 5);
+    const pool = buildSessionQuestions(shuffleArray([...questionsDB]).slice(0, 5));
     currentSession = {
         ...EMPTY_SESSION,
+        id: newSessionId(),
         mode: 'daily',
         section: 'mixed',
         questions: pool,
         answers: new Array(5).fill(null),
         startTime: Date.now()
     };
-    setPracticeBackHandler();
-    persistSession();
-    showPage('practice');
-    renderQuestion();
+    beginSession();
 }
 
 // ==================== Print / PDF Export ====================
@@ -1736,9 +1933,7 @@ function printCurrentView() {
 
 function exportProgressReport() {
     const points = userProgress.points || 0;
-    const accuracy = userProgress.questionsAnswered > 0
-        ? Math.round((userProgress.correctAnswers / userProgress.questionsAnswered) * 100)
-        : 0;
+    const accuracy = getAccuracy(userProgress);
     const earned = (userProgress.badges || []).map(id => BADGES.find(b => b.id === id)).filter(Boolean);
 
     const stats = [
@@ -1761,16 +1956,16 @@ function exportProgressReport() {
     }
     report.innerHTML = `
         <h1>تقرير التقدم - قدراتي</h1>
-        <p>التاريخ: ${escapeHTML(new Date().toLocaleDateString('ar-SA'))}</p>
+        <p>التاريخ: ${escapeHTML(new Date().toLocaleDateString('ar-SA-u-ca-gregory-nu-latn'))}</p>
         <h2>الإحصائيات</h2>
         ${stats.map(([k, v]) => `<div class="print-stat"><span>${escapeHTML(k)}</span><strong>${escapeHTML(v)}</strong></div>`).join('')}
         <h2>الشارات المُحصّلة</h2>
         <p>${earned.length ? earned.map(b => escapeHTML(`${b.icon} ${b.name}`)).join(' • ') : 'لا توجد شارات بعد'}</p>
     `;
     document.body.classList.add('printing-report');
+    // window.print لا يوقف التنفيذ في كل متصفحات الجوال، فالمهلة الثابتة قد تسبق الطباعة
+    window.addEventListener('afterprint', () => document.body.classList.remove('printing-report'), { once: true });
     window.print();
-    // تُستدعى بعد إغلاق حوار الطباعة في كل المتصفحات الحديثة
-    setTimeout(() => document.body.classList.remove('printing-report'), 500);
 }
 
 // ==================== Admin: Backup / Restore / CSV ====================
@@ -1802,13 +1997,12 @@ function setBusy(input, busy) {
     input.disabled = busy;
 }
 
-function readFileAsText(file) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = e => resolve(e.target.result);
-        reader.onerror = () => reject(reader.error || new Error('تعذر قراءة الملف'));
-        reader.readAsText(file);
-    });
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+
+function isFileTooLarge(file) {
+    if (file.size <= MAX_IMPORT_BYTES) return false;
+    showToast('❌ الملف أكبر من 10 ميجابايت', 'error', 5000);
+    return true;
 }
 
 const MAX_IMPORT_ITEMS = 5000;
@@ -1819,7 +2013,8 @@ async function importAllData(input) {
     setBusy(input, true);
     showToast('جارٍ قراءة الملف…');
     try {
-        const data = JSON.parse(await readFileAsText(file));
+        if (isFileTooLarge(file)) return;
+        const data = JSON.parse(await file.text());
         const isV2 = data && typeof data === 'object' && data.version >= 2;
         const isLegacy = data && typeof data === 'object'
             && (Array.isArray(data.questions) || Array.isArray(data.tests) || data.progress);
@@ -1869,7 +2064,7 @@ async function importAllData(input) {
             const rawT = (Array.isArray(data.tests) ? data.tests : []).slice(0, MAX_IMPORT_ITEMS);
             const validT = rawT.filter(isValidImportedTest);
             skipped += rawT.length - validT.length;
-            const migrated = migrateLegacyData({ ...data, questions: validQ, tests: validT }, getSampleQuestions(), getSampleTests());
+            const migrated = migrateLegacyData({ ...data, questions: validQ, tests: validT }, SAMPLE_QUESTIONS, SAMPLE_TESTS);
             nextContent = migrated.userContent;
             if (migrated.progress) nextProgress = pruneProgress(sanitizeProgress({ ...userProgress, ...migrated.progress }));
         }
@@ -1877,13 +2072,11 @@ async function importAllData(input) {
         const saved = commitChange(() => {
             userContent = nextContent;
             userProgress = nextProgress;
+            applyNormalizedIds();
         });
         if (!saved) return;
-        renderQuestionsTable();
-        renderAdminTests();
-        renderTests();
-        renderProgress();
-        updateUI();
+        checkDailyChallenge();
+        renderAll();
         showToast(skipped > 0
             ? `✓ تمت الاستعادة مع استبعاد ${skipped} عنصراً غير صالح`
             : '✓ تم استعادة البيانات بنجاح', skipped > 0 ? 'warning' : 'success', 5000);
@@ -1916,26 +2109,37 @@ async function importQuestionsCSV(input) {
     setBusy(input, true);
     showToast('جارٍ قراءة الملف…');
     try {
-        let text = await readFileAsText(file);
-        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-        const rows = parseCSV(text);
+        if (isFileTooLarge(file)) return;
+        const { text, encoding } = decodeTextBytes(await file.arrayBuffer());
+        const lossy = encoding === 'windows-1256';
+        const rows = parseCSV(text, detectDelimiter(text));
         if (rows.length < 2) {
             showToast('❌ الملف فارغ', 'error');
             return;
         }
         // الصف بمعرّف موجود يحدّث سؤاله، والجديد يُضاف، والمكرر نصاً يُتخطّى (planCSVImport)
-        const plan = planCSVImport(rows, questionsDB, nextQuestionId(), MAX_IMPORT_ITEMS);
+        const plan = planCSVImport(rows, questionsDB, nextQuestionId(), MAX_IMPORT_ITEMS, { lossy });
         if (plan.error) {
             showToast(`❌ أعمدة ناقصة: ${plan.missing.join('، ')}`, 'error', 5000);
             return;
         }
-        const skipped = plan.invalid + plan.duplicates;
+        const skipped = plan.invalid + plan.duplicates + plan.damaged;
+        const encodingHint = plan.damaged
+            ? ` تُخطّي ${plan.damaged} سؤالاً فقدت رموزها (مثل √ وπ) بسبب ترميز الملف — احفظه من Excel بصيغة «CSV UTF-8».` : '';
         if (!plan.added.length && !plan.updated.length) {
             const nothingNew = plan.unchanged > 0 && !skipped;
             showToast(nothingNew
                 ? 'لا جديد في الملف — كل أسئلته مطابقة للموجود'
-                : `❌ لم يُستورد أي سؤال (غير صالح: ${plan.invalid}، مكرر: ${plan.duplicates})`, nothingNew ? 'info' : 'error', 5000);
+                : `❌ لم يُستورد أي سؤال (غير صالح: ${plan.invalid}، مكرر: ${plan.duplicates}).${encodingHint}`, nothingNew ? 'info' : 'error', 6000);
             return;
+        }
+        // الإضافة لا تمسّ الموجود، أما التحديث فيستبدله — لا يمرّ بلا موافقة
+        if (plan.updated.length) {
+            const preview = plan.updated.slice(0, 3).map(q => `«${q.text.slice(0, 40)}»`).join('، ');
+            const proceed = await askConfirm(
+                `سيستبدل الملف ${plan.updated.length} من أسئلتك الموجودة (منها ${preview})، ويضيف ${plan.added.length}.${encodingHint} هل تريد المتابعة؟`,
+                { title: 'استيراد CSV', okLabel: 'استبدال وإضافة' });
+            if (!proceed) return;
         }
         const saved = commitChange(() => {
             // تحديث الأسئلة المخصصة دفعة واحدة بخريطة بدل البحث عن كل سؤال على حدة
@@ -1950,6 +2154,7 @@ async function importQuestionsCSV(input) {
         updateUI();
         const parts = [`أُضيف ${plan.added.length}`, `حُدّث ${plan.updated.length}`];
         if (plan.duplicates) parts.push(`تُخطّي ${plan.duplicates} مكرراً`);
+        if (plan.damaged) parts.push(`تُخطّي ${plan.damaged} فقدت رموزها بسبب الترميز`);
         if (plan.invalid) parts.push(`تُخطّي ${plan.invalid} غير صالح`);
         showToast(`✓ ${parts.join('، ')}`, skipped ? 'warning' : 'success', 5000);
     } catch (err) {
@@ -1973,8 +2178,9 @@ function registerServiceWorker() {
 }
 
 function updateUI() {
-    document.getElementById('verbalProgress').textContent = `${calculateSectionProgress('verbal')}% مكتمل`;
-    document.getElementById('quantProgress').textContent = `${calculateSectionProgress('quant')}% مكتمل`;
+    document.getElementById('userScore').textContent = `${getAccuracy(userProgress)}%`;
+    document.getElementById('verbalProgress').textContent = `${calculateSectionProgress('verbal')}% إتقان`;
+    document.getElementById('quantProgress').textContent = `${calculateSectionProgress('quant')}% إتقان`;
     document.getElementById('totalQuestions').textContent = questionsDB.length;
     document.getElementById('totalTests').textContent = testsDB.length;
     renderMasteryBars();
@@ -1999,7 +2205,9 @@ const ACTIONS = {
     'select-option': (el) => selectOption(Number(el.dataset.index)),
     'prev-question': previousQuestion,
     'next-question': nextQuestion,
-    'finish-practice': finishPractice,
+    'finish-practice': requestFinish,
+    'goto-question': (el) => gotoQuestion(Number(el.dataset.index)),
+    'review-mistakes': renderReview,
     'toggle-save': (el) => toggleSaveQuestion(Number(el.dataset.id)),
     'remove-saved': (el) => removeSaved(Number(el.dataset.id)),
     'filter-solved': (el) => filterSolved(el.dataset.filter, el),
@@ -2074,6 +2282,10 @@ function bindEvents() {
     });
 
     window.addEventListener('hashchange', renderRoute);
+    window.addEventListener('storage', syncFromOtherTab);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') refreshDay();
+    });
 
     // تحذير المتصفح قبل إغلاق التبويب أثناء اختبار مؤقت جارٍ
     window.addEventListener('beforeunload', (e) => {
