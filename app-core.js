@@ -86,6 +86,59 @@
         return max + 1;
     }
 
+    // معرّفات محتوى المستخدم: عشوائية من 10 خانات، لا «أكبر معرّف + 1».
+    // التسلسل كان يعطي أول سؤال مضاف على كل جهاز المعرّف نفسه، فيمسح ملفُ معلمٍ
+    // أسئلةَ معلم آخر عند الاستيراد، ويتصادم مع أول سؤال يُضاف لبنك العينة لاحقاً.
+    // ولا تتجاوز 10 خانات: Excel يحوّل ما فوق 11 خانة إلى صيغة علمية فيُفسدها.
+    const CUSTOM_ID_MIN = 1000000000;
+    const CUSTOM_ID_MAX = 9999999999;
+
+    function isCustomId(id) {
+        return Number.isInteger(id) && id >= CUSTOM_ID_MIN && id <= CUSTOM_ID_MAX;
+    }
+
+    function nextCustomId(ids, random = Math.random) {
+        const taken = new Set(ids);
+        let id = CUSTOM_ID_MIN + Math.floor(random() * (CUSTOM_ID_MAX - CUSTOM_ID_MIN + 1));
+        while (taken.has(id)) id = id >= CUSTOM_ID_MAX ? CUSTOM_ID_MIN : id + 1;
+        return id;
+    }
+
+    // يعيد ترقيم محتوى المستخدم القديم (505 مثلاً) أو المكرر إلى النطاق المخصص،
+    // وينقل الأسئلة المحفوظة إلى معرّفاتها الجديدة. نقي: يُعيد نسخاً جديدة.
+    function normalizeCustomIds(userContent, savedQuestions, random = Math.random) {
+        const renumber = list => {
+            const taken = new Set(list.map(x => x.id));
+            const seen = new Set();
+            const map = new Map();
+            const items = list.map(item => {
+                if (isCustomId(item.id) && !seen.has(item.id)) {
+                    seen.add(item.id);
+                    return item;
+                }
+                const id = nextCustomId(taken, random);
+                taken.add(id);
+                seen.add(id);
+                // المكرر داخل النطاق: المحفوظ يبقى على النسخة الأولى
+                if (!isCustomId(item.id) && !map.has(item.id)) map.set(item.id, id);
+                return { ...item, id };
+            });
+            return { items, map, changed: items.some((x, i) => x !== list[i]) };
+        };
+        const questions = renumber(userContent.customQuestions);
+        const tests = renumber(userContent.customTests);
+        return {
+            changed: questions.changed || tests.changed,
+            userContent: { ...userContent, customQuestions: questions.items, customTests: tests.items },
+            savedQuestions: (savedQuestions || []).map(id => questions.map.get(id) ?? id)
+        };
+    }
+
+    function getAccuracy(progress) {
+        const answered = (progress && progress.questionsAnswered) || 0;
+        return answered > 0 ? Math.round(((progress.correctAnswers || 0) / answered) * 100) : 0;
+    }
+
     function getLevel(points) {
         return Math.floor(points / POINTS_PER_LEVEL) + 1;
     }
@@ -162,7 +215,31 @@
             && Number.isFinite(t.timeLimit) && t.timeLimit > 0);
     }
 
-    function parseCSV(text) {
+    // Excel يحفظ «CSV» العادي بترميز ويندوز لا UTF-8، وقراءته كـUTF-8 تحوّل كل
+    // حرف عربي إلى «�» بصمت. نجرّب UTF-8 بصرامة، فإن فشل فالملف Windows-1256.
+    function decodeTextBytes(input) {
+        const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+        if (bytes[0] === 0xFF && bytes[1] === 0xFE) {
+            return { text: new TextDecoder('utf-16le').decode(bytes), encoding: 'utf-16le' };
+        }
+        try {
+            return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf-8' };
+        } catch (_) {
+            return { text: new TextDecoder('windows-1256').decode(bytes), encoding: 'windows-1256' };
+        }
+    }
+
+    // Excel بالإعدادات العربية يفصل بـ«;» لا «,» — نستنتج الفاصل من سطر العناوين
+    function detectDelimiter(text) {
+        const header = String(text).split(/\r?\n/, 1)[0];
+        let best = ',';
+        for (const d of [';', '\t']) {
+            if (header.split(d).length > header.split(best).length) best = d;
+        }
+        return best;
+    }
+
+    function parseCSV(text, delimiter = ',') {
         const rows = [];
         let row = [], cell = '', inQuotes = false;
         for (let i = 0; i < text.length; i++) {
@@ -173,7 +250,7 @@
                 else { cell += c; }
             } else {
                 if (c === '"') { inQuotes = true; }
-                else if (c === ',') { row.push(cell); cell = ''; }
+                else if (c === delimiter) { row.push(cell); cell = ''; }
                 else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
                 else if (c === '\r') {}
                 else { cell += c; }
@@ -224,6 +301,18 @@
             options,
             correct: correct === -1 ? question.correct : correct
         };
+    }
+
+    // أسئلة نص الاستيعاب الواحد تأتي متتابعة: يقرأ الطالب النص مرة واحدة بدل
+    // أن يعود إليه متفرقاً. موقع كل نص في الجلسة وترتيب أسئلته يبقيان عشوائيين.
+    function groupByContext(list) {
+        const groups = new Map();
+        list.forEach((q, i) => {
+            const key = q.context || `#${i}`;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(q);
+        });
+        return [...groups.values()].flat();
     }
 
     function getCategoryName(key) {
@@ -399,6 +488,15 @@
             dailyStats[key] = { questions: num(val.questions), correct: num(val.correct) };
         }
 
+        // حقول التحدي تُعرض في الصفحة، فلا يمرّ منها نص حر من ملف مستورد
+        const rawDaily = obj(p.dailyChallenge);
+        const dailyChallenge = Object.keys(rawDaily).length ? {
+            date: typeof rawDaily.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDaily.date) ? rawDaily.date : null,
+            completed: rawDaily.completed === true,
+            correct: num(rawDaily.correct),
+            total: num(rawDaily.total)
+        } : {};
+
         return {
             ...p,
             streak: num(p.streak),
@@ -411,7 +509,7 @@
             categoryProgress,
             dailyStats,
             testResults: arr(p.testResults).filter(r => r && typeof r === 'object'),
-            dailyChallenge: obj(p.dailyChallenge),
+            dailyChallenge,
             dailyChallengesCompleted: num(p.dailyChallengesCompleted)
         };
     }
@@ -486,7 +584,9 @@
 
         const total = correct + wrong + unanswered;
         const percentage = total > 0 ? Math.round((correct / total) * 100) : 0;
-        const timeSpent = Date.now() - session.startTime;
+        // اختبار انتهى وقته والصفحة مغلقة يُصحَّح لاحقاً — لا يُحسب الغياب وقت حل
+        const elapsed = Math.max(0, Date.now() - session.startTime);
+        const timeSpent = session.timeLimit ? Math.min(elapsed, session.timeLimit) : elapsed;
 
         return {
             correct,
@@ -501,6 +601,31 @@
         };
     }
 
+    // ==================== الجلسة المحفوظة ====================
+    const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+    function isValidSession(s) {
+        return Boolean(s && typeof s === 'object'
+            && ['practice', 'test', 'daily'].includes(s.mode)
+            && Array.isArray(s.questions) && s.questions.length > 0
+            && s.questions.every(q => q && typeof q === 'object' && Array.isArray(q.options))
+            && Array.isArray(s.answers) && s.answers.length === s.questions.length
+            && Number.isInteger(s.currentIndex) && s.currentIndex >= 0 && s.currentIndex < s.questions.length
+            && Number.isFinite(s.startTime));
+    }
+
+    // resumable: تُستأنف · timed-out: اختبار انتهى وقته فيُصحَّح بإجاباته · stale: تُهمل
+    function getSessionStatus(session, now = Date.now()) {
+        if (!isValidSession(session)) return 'stale';
+        if (session.timeLimit) {
+            return now - session.startTime >= session.timeLimit ? 'timed-out' : 'resumable';
+        }
+        const lastSeen = Number.isFinite(session.savedAt) ? session.savedAt : session.startTime;
+        // تحدي الأمس لا يُستأنف اليوم وإلا احتُسب إكمالاً لتحدي اليوم
+        if (session.mode === 'daily' && getTodayKey(new Date(session.startTime)) !== getTodayKey(new Date(now))) return 'stale';
+        return now - lastSeen > SESSION_MAX_AGE_MS ? 'stale' : 'resumable';
+    }
+
     // ==================== احتساب الجهد (مصدر وحيد ومُختبَر) ====================
     // كان الاحتساب موزعاً في app.js بلا اختبارات، فاحتُسبت الجلسة الفارغة إنجازاً
     // كاملاً (الأسئلة المتروكة «مُجابة» والتحدي يُكافأ بلا إجابة)، بينما لم يُحتسب
@@ -511,7 +636,8 @@
 
     function advanceStreak(progress, now = new Date()) {
         const today = getTodayKey(now);
-        if (progress.lastActive === today) return;
+        // المقارنة بـ>= لا بـ===: اختبار أمس المُصحَّح اليوم لا يُرجع التتابع للوراء
+        if (progress.lastActive && progress.lastActive >= today) return;
         progress.streak = progress.lastActive === getYesterdayKey(now) ? (progress.streak || 0) + 1 : 1;
         progress.lastActive = today;
     }
@@ -612,7 +738,10 @@
     //   بعد أن كان يضاعف البنك كله (التصدير يشمل أسئلة العينة).
     // - صف جديد يُضاف بمعرّف فريد متسلسل يبدأ من firstNewId.
     // - صف يطابق نصُّه سؤالاً موجوداً في القسم نفسه يُتخطّى بدل أن يتكرر.
-    function planCSVImport(rows, existing, firstNewId, maxRows = Infinity) {
+    // - معرّف مخصص غير موجود هنا (ملف من جهاز آخر) يُحفظ كما هو، فتصل تصحيحات
+    //   صاحبه لاحقاً إلى السؤال نفسه بدل أن تتكرر.
+    // - lossy: الملف بترميز يُسقط رموزاً مثل √ وπ إلى «?»، فلا نحدّث بها سؤالاً سليماً.
+    function planCSVImport(rows, existing, firstNewId, maxRows = Infinity, { lossy = false } = {}) {
         const headers = (rows[0] || []).map(h => String(h).trim());
         const missing = CSV_REQUIRED.filter(h => !headers.includes(h));
         if (missing.length) return { error: 'missing-columns', missing };
@@ -624,7 +753,9 @@
 
         const byId = new Map(existing.map(q => [q.id, q]));
         const knownTexts = new Set(existing.map(textKey));
-        const plan = { added: [], updated: [], unchanged: 0, duplicates: 0, invalid: 0 };
+        const plan = { added: [], updated: [], unchanged: 0, duplicates: 0, invalid: 0, damaged: 0 };
+        const usedIds = new Set(byId.keys());
+        const countMarks = q => ([q.text, q.explanation, q.context, ...q.options].join('').match(/\?/g) || []).length;
         let newId = firstNewId;
 
         const limit = Math.min(rows.length, maxRows + 1);
@@ -652,17 +783,21 @@
                 const candidate = { ...target, ...fields };
                 if (!isValid(candidate)) { plan.invalid++; continue; }
                 if (sameQuestionContent(candidate, target)) { plan.unchanged++; continue; }
+                if (lossy && countMarks(candidate) > countMarks(target)) { plan.damaged++; continue; }
                 plan.updated.push(candidate);
                 byId.set(candidate.id, candidate);
                 continue;
             }
 
-            const candidate = { id: newId, explanation: '', context: null, ...fields, custom: true };
+            while (usedIds.has(newId)) newId++;
+            const foreignId = idCell && /^\d+$/.test(idCell) ? Number(idCell) : null;
+            const id = isCustomId(foreignId) && !usedIds.has(foreignId) ? foreignId : newId;
+            const candidate = { id, explanation: '', context: null, ...fields, custom: true };
             if (!isValid(candidate)) { plan.invalid++; continue; }
             if (knownTexts.has(textKey(candidate))) { plan.duplicates++; continue; }
             knownTexts.add(textKey(candidate));
             plan.added.push(candidate);
-            newId++;
+            usedIds.add(id);
         }
         return plan;
     }
@@ -684,6 +819,10 @@
         getYesterdayKey,
         normalizeArabic,
         nextId,
+        isCustomId,
+        nextCustomId,
+        normalizeCustomIds,
+        getAccuracy,
         getLevel,
         getLevelProgress,
         getDifficultyLabel,
@@ -691,11 +830,14 @@
         validateQuestionMeta,
         isValidImportedQuestion,
         isValidImportedTest,
+        decodeTextBytes,
+        detectDelimiter,
         parseCSV,
         escapeCSV,
         unescapeCSVCell,
         shuffleArray,
         shuffleQuestionOptions,
+        groupByContext,
         getCategoryName,
         sumCategoryAttempts,
         getCategoryMastery,
@@ -713,6 +855,8 @@
         pruneProgress,
         MAX_TEST_RESULTS,
         calculateSessionResults,
+        isValidSession,
+        getSessionStatus,
         DAILY_CHALLENGE_BONUS,
         advanceStreak,
         creditAnswers,

@@ -6,7 +6,7 @@
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { SUBCATEGORIES, DIFFICULTIES } = require('../app-core.js');
+const { SUBCATEGORIES, DIFFICULTIES, normalizeArabic } = require('../app-core.js');
 const { getSampleQuestions } = require('../questions.js');
 
 if (typeof getSampleQuestions !== 'function') {
@@ -30,6 +30,9 @@ const GENERIC_EXPLANATIONS = [
 ];
 const MIN_EXPLANATION_LENGTH = 25;
 const MIN_READING_CONTEXT = 200;
+// إن كانت الإجابة الصحيحة هي الأطول وحدها في أغلب أسئلة الفئة، صار التخمين
+// بالطول يغني عن القراءة (بلغت 88% في الاستيعاب). خلط الخيارات لا يعالج هذا.
+const MAX_LONGEST_IS_CORRECT = 0.45;
 
 // يقيّم الخيار العددي/الكسري إلى رقم؛ يعيد null للنصوص الوصفية (مثل «الأولى أكبر»)
 function numericValue(raw) {
@@ -104,6 +107,13 @@ for (const q of questions) {
         errors.push(`${label}: «كل ما سبق» لا تصلح إجابة إكمال (تكسر الجملة عند التعويض)`);
     }
 
+    // الخطأ السياقي: المطلوب كلمة من الجملة، فخيار غائب عنها يُستبعد بلا تفكير
+    if (q.subcategory === 'context' && Array.isArray(q.options)) {
+        const sentence = normalizeArabic(q.text);
+        const outside = q.options.filter(o => !sentence.includes(normalizeArabic(o)));
+        if (outside.length) errors.push(`${label}: خيار ليس من كلمات الجملة (${outside.join('، ')})`);
+    }
+
     if (q.subcategory === 'reading') {
         if (!q.context) {
             errors.push(`${label}: سؤال استيعاب مقروء بلا نص سياق`);
@@ -132,6 +142,23 @@ for (const q of questions) if (Number.isInteger(q.correct) && q.correct >= 0 && 
 console.log('توزيع موقع الإجابة في البيانات: ' +
     positions.map((n, i) => `${'أبجد'[i]} ${Math.round(n / questions.length * 100)}%`).join(' / ') +
     ' (يُخلط عند العرض)');
+
+// التخمين بلا معرفة على مستوى الفئة: بالطول، أو باستبعاد خيار لا يصحّ أبداً
+for (const [section, subs] of Object.entries(SUBCATEGORIES)) {
+    for (const sub of subs) {
+        const list = questions.filter(q => q.section === section && q.subcategory === sub && Array.isArray(q.options));
+        if (!list.length) continue;
+        const longest = list.filter(q => q.options.every((o, i) =>
+            i === q.correct || String(o).length < String(q.options[q.correct]).length)).length;
+        if (longest / list.length > MAX_LONGEST_IS_CORRECT) {
+            errors.push(`فئة ${section}_${sub}: الإجابة الصحيحة هي الأطول وحدها في ${longest} من ${list.length} سؤالاً — وازن أطوال الخيارات`);
+        }
+    }
+}
+const comparison = questions.filter(q => q.subcategory === 'comparison');
+if (comparison.length && !comparison.some(q => /لا يمكن/.test(String(q.options?.[q.correct])))) {
+    errors.push('فئة quant_comparison: «لا يمكن التحديد» ليست صحيحة في أي سؤال، فتُستبعد دائماً');
+}
 
 if (errors.length) {
     console.error(`\n❌ أخطاء (${errors.length}):`);
